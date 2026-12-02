@@ -2,9 +2,10 @@
 """
 Convert an official Seeking Alpha ETF screener Excel export into data.js.
 
-Keeps rows with Yield TTM >= 3%, converts decimals to percent and Excel
-serials to YYYY-MM-DD, and writes records in the same field order and
-number format as the existing dashboard file. Writes DATA_UPDATED_AT in
+Keeps rows with Yield TTM >= 3% (plus always-included tickers such as
+SCHD, even if Yield TTM dips slightly below 3%), converts decimals to
+percent and Excel serials to YYYY-MM-DD, and writes records in the same
+field order and number format as the existing dashboard file. Writes DATA_UPDATED_AT in
 data.js so the page can render "Data:" and "Last updated:", and also
 refreshes those static fallback strings in index.html.
 
@@ -26,7 +27,9 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUTPUT = ROOT / "data.js"
 DEFAULT_INDEX = ROOT / "index.html"
 
-YIELD_MIN_DECIMAL = 0.03  # Seeking Alpha stores 3% as 0.03 (lowered from 6% so SCHD is included)
+YIELD_MIN_DECIMAL = 0.03  # Seeking Alpha stores 3% as 0.03
+# Always keep these tickers even if Yield TTM dips slightly below the cutoff.
+ALWAYS_INCLUDE_TICKERS = {"SCHD"}
 
 # data.js field order (must stay stable — the page reads these names).
 FIELD_ORDER = (
@@ -222,8 +225,14 @@ def to_date_str(value) -> str | None:
 
 
 def row_to_record(row: dict) -> dict | None:
+    symbol_raw = row.get("Symbol")
+    symbol = "" if is_blank(symbol_raw) else str(symbol_raw).strip()
+    if not symbol:
+        return None
+
     yttm = as_float(row.get("Yield TTM"))
-    if yttm is None or yttm < YIELD_MIN_DECIMAL:
+    always_include = symbol.upper() in ALWAYS_INCLUDE_TICKERS
+    if not always_include and (yttm is None or yttm < YIELD_MIN_DECIMAL):
         return None
 
     rec: dict = {key: None for key in FIELD_ORDER}
@@ -231,9 +240,6 @@ def row_to_record(row: dict) -> dict | None:
     for excel_key, js_key in TEXT_FIELDS.items():
         value = row.get(excel_key)
         rec[js_key] = "" if is_blank(value) else str(value).strip()
-
-    if not rec["symbol"]:
-        return None
 
     for excel_key, js_key in PERCENT_FIELDS.items():
         rec[js_key] = to_percent(row.get(excel_key))
