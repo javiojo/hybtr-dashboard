@@ -34,3 +34,17 @@ footer{text-align:center;font-size:12px;color:var(--txt2);padding:1.5rem;border-
   h1{font-size:1.4rem}
   main{margin:2rem auto;padding:0 1rem 3rem}
 }
+
+h3{font-size:1rem;font-weight:600;color:var(--txt);margin:1.35rem 0 .45rem}
+ol{color:var(--txt2);padding-left:1.4rem;margin-bottom:.875rem}
+ol li{margin-bottom:.5rem}
+strong{color:var(--txt);font-weight:600}
+.example{border:1px solid var(--border);border-radius:var(--rl);padding:1rem 1.15rem;margin:1.25rem 0 1.5rem;background:var(--navy-dark)}
+.example .label{font-size:11px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--lime);margin-bottom:.65rem}
+.example p:last-child{margin-bottom:0}
+.example .table-wrap{margin:0.75rem 0 1rem}
+.example table td,.example table th{white-space:nowrap;font-family:var(--mono);color:var(--txt)}
+.example table td:first-child,.example table th:first-child{font-family:var(--font);color:var(--txt2);white-space:normal}
+.faq{margin:2rem 0 1.5rem}
+.faq h3{margin-top:1.5rem}
+.faq h3:first-of-type{margin-top:1rem}
