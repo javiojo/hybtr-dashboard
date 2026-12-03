@@ -334,6 +334,43 @@ def test_yield_filter_and_mapping_on_synthetic(tmp_path: Path):
     assert not text.endswith("];\n")
 
 
+def test_always_includes_schd_below_yield_cutoff():
+    """SCHD stays in even if Yield TTM is slightly under 3%; other sub-3% ETFs do not."""
+    rows = [
+        {
+            "Symbol": "DROP1",
+            "Fund Name": "Too Low Yield ETF",
+            "Yield TTM": 0.0299,
+            "Yield FWD": 0.03,
+            "1Y Total Return": 0.10,
+        },
+        {
+            "Symbol": "SCHD",
+            "Fund Name": "Schwab US Dividend Equity ETF",
+            "Yield TTM": 0.029835835,
+            "Yield FWD": 0.030172658,
+            "1Y Total Return": 0.3283076458260348,
+        },
+        {
+            "Symbol": "KEEP1",
+            "Fund Name": 'Acme "Alpha" Income ETF',
+            "Yield TTM": 0.12,
+            "Yield FWD": 0.11,
+            "1Y Total Return": 0.4471,
+        },
+    ]
+    records = ingest_sa.ingest_rows(rows)
+    symbols = [r["symbol"] for r in records]
+    assert symbols == ["KEEP1", "SCHD"]
+    schd = records[1]
+    assert schd["name"] == "Schwab US Dividend Equity ETF"
+    assert schd["yTTM"] == pytest.approx(2.9835835)
+    # Allowlist match is case-insensitive.
+    lowered = ingest_sa.row_to_record({"Symbol": "schd", "Yield TTM": 0.02, "Fund Name": "Schwab"})
+    assert lowered is not None
+    assert lowered["symbol"] == "schd"
+
+
 def test_dry_run_writes_nothing(tmp_path: Path, capsys):
     xlsx = tmp_path / "tiny.xlsx"
     write_synthetic_xlsx(xlsx)
