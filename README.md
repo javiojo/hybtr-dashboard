@@ -14,6 +14,7 @@ Two jobs keep the numbers current. Neither one logs into Seeking Alpha or scrape
    - It skips the file if it was already ingested (see `.ingest_state.json`).
 2. **Daily prices, returns, and technicals** (Yahoo Finance, automatic) — workflow `enrich-daily.yml`, weekdays at 11:00 UTC.
    - `scripts/enrich.py` refreshes `price`, `chg`, `w1`, `m1`, `m3`, `m6`, `ytd`, `ret1y`, 52-week high/low, SMAs, vs-SMA, and Wilder RSI(14) from dividend-adjusted Yahoo history.
+   - If Yahoo records a split but leaves a split-sized jump in the adjusted closes, the pre-split segment is rescaled before returns are computed. A remaining 4× overnight gap skips history-derived fields instead of writing a corrupted spike.
    - It never overwrites a field with a missing value, and it does not touch Seeking Alpha-only fields (AUM, issuer, asset class, fund type, expense ratio, holdings, frequency, payout/ex-div dates, Yield TTM/FWD).
 
 Both workflows share a concurrency group and rebase before they push so they cannot clobber each other. They commit to `main` as `github-actions[bot]`, which is what GitHub Pages deploys.
@@ -35,7 +36,8 @@ python scripts/enrich.py
 
 pytest -q
 
-# Rebuild the crawlable Top 50 table in index.html and top-50.html
+# Rebuild the crawlable Top 50 table in index.html and top-50.html,
+# refresh homepage Data/Last updated dates, and write sitemap.xml lastmod.
 python scripts/build_top50.py
 
 # Regenerate og-image.png and the compressed nav logo (optional)

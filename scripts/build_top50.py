@@ -2,7 +2,9 @@
 """Rebuild the crawlable Top 50 snapshot from data.js.
 
 Writes static rows into index.html between <!-- TOP50:START --> and
-<!-- TOP50:END --> (inside #tbody) and regenerates top-50.html.
+<!-- TOP50:END --> (inside #tbody), refreshes the static homepage
+"Data:" / "Last updated:" dates from DATA_UPDATED_AT, regenerates
+top-50.html, and writes sitemap.xml lastmod values.
 
 Run from the repo root after data.js is updated:
 
@@ -11,6 +13,7 @@ Run from the repo root after data.js is updated:
 from __future__ import annotations
 
 import html
+import json
 import re
 from datetime import datetime
 from pathlib import Path
@@ -19,9 +22,24 @@ ROOT = Path(__file__).resolve().parents[1]
 DATA_JS = ROOT / "data.js"
 INDEX = ROOT / "index.html"
 TOP50_PAGE = ROOT / "top-50.html"
+SITEMAP = ROOT / "sitemap.xml"
 MARK_START = "<!-- TOP50:START -->"
 MARK_END = "<!-- TOP50:END -->"
 N = 50
+
+# Guide lastmod comes from JSON-LD dateModified. privacy.html stays out.
+SITEMAP_PAGES = (
+    ("https://hybtretfs.com/", "daily", "1.0", "data"),
+    ("https://hybtretfs.com/top-50.html", "daily", "0.9", "data"),
+    ("https://hybtretfs.com/high-yield-etfs-total-return.html", "monthly", "0.8", "high-yield-etfs-total-return.html"),
+    ("https://hybtretfs.com/yield-trap-etfs.html", "monthly", "0.8", "yield-trap-etfs.html"),
+    ("https://hybtretfs.com/weekly-canadian-high-yield-etfs.html", "monthly", "0.8", "weekly-canadian-high-yield-etfs.html"),
+)
+
+# Non-leveraged 1Y spikes that disagree with 3Y history or 52-week range.
+OUTLIER_RET1Y_MIN = 150.0
+OUTLIER_RET3Y_MAX = 25.0
+OUTLIER_PRICE_LOW_RATIO = 8.0
 
 
 def parse_data_js(text: str) -> tuple[str, list[dict]]:
@@ -81,16 +99,59 @@ def fmt_yield(v) -> str:
 
 def format_date(iso: str) -> str:
     try:
-        return datetime.strptime(iso, "%Y-%m-%d").strftime("%B %-d, %Y")
+        day = datetime.strptime(iso, "%Y-%m-%d")
+        return day.strftime("%B ") + str(day.day) + day.strftime(", %Y")
     except Exception:
-        try:
-            return datetime.strptime(iso, "%Y-%m-%d").strftime("%B %d, %Y")
-        except Exception:
-            return iso or "unknown date"
+        return iso or "unknown date"
+
+
+def is_leveraged_or_inverse(e: dict) -> bool:
+    fund_type = str(e.get("fund_type") or "")
+    if fund_type in ("Leveraged", "Inverse"):
+        return True
+    name = str(e.get("name") or "")
+    return bool(re.search(r"\b([23]x|2\.0x|3\.0x)\b", name, re.I))
+
+
+def is_corrupt_return_spike(e: dict) -> bool:
+    """True when a non-leveraged 1Y spike looks like bad split/scale data.
+
+    Flags a fund when 1Y total return is extreme and either:
+      * 3Y total return is small, or
+      * the 52-week low is far below the current price.
+    Leveraged and inverse funds are excluded from this guard because
+    genuine outsized moves are common there.
+    """
+    if is_leveraged_or_inverse(e):
+        return False
+    ret1y = e.get("ret1y")
+    if ret1y is None or ret1y < OUTLIER_RET1Y_MIN:
+        return False
+    ret3y = e.get("ret3y")
+    small_3y = ret3y is not None and ret3y <= OUTLIER_RET3Y_MAX
+    price, low52 = e.get("price"), e.get("low52")
+    low_far_below = (
+        price is not None
+        and low52 is not None
+        and low52 > 0
+        and (price / low52) >= OUTLIER_PRICE_LOW_RATIO
+    )
+    return bool(small_3y or low_far_below)
+
+
+def ranking_universe(recs: list[dict]) -> tuple[list[dict], list[dict]]:
+    kept, excluded = [], []
+    for rec in recs:
+        if is_corrupt_return_spike(rec):
+            excluded.append(rec)
+        else:
+            kept.append(rec)
+    return kept, excluded
 
 
 def top_n(recs: list[dict], n: int = N) -> list[dict]:
-    return sorted(recs, key=sort_key)[:n]
+    eligible, _excluded = ranking_universe(recs)
+    return sorted(eligible, key=sort_key)[:n]
 
 
 def tbody_rows(rows: list[dict]) -> str:
@@ -144,13 +205,58 @@ def standalone_rows(rows: list[dict]) -> str:
     return "\n".join(out)
 
 
-def inject_index(rows_html: str) -> None:
+def inject_index(rows_html: str, updated: str) -> None:
     text = INDEX.read_text(encoding="utf-8")
     if MARK_START not in text or MARK_END not in text:
         raise SystemExit(f"Missing {MARK_START} / {MARK_END} markers in index.html")
     pattern = re.compile(re.escape(MARK_START) + r".*?" + re.escape(MARK_END), re.S)
     replacement = f"{MARK_START}\n{rows_html}\n{MARK_END}"
-    INDEX.write_text(pattern.sub(replacement, text, count=1), encoding="utf-8")
+    text = pattern.sub(replacement, text, count=1)
+    date_label = format_date(updated)
+    text = re.sub(
+        r'(id="navMeta">)Data: [^<]+',
+        rf"\1Data: {date_label}",
+        text,
+        count=1,
+    )
+    text = re.sub(
+        r'(id="footerDate">)Last updated: [^<]+',
+        rf"\1Last updated: {date_label}",
+        text,
+        count=1,
+    )
+    INDEX.write_text(text, encoding="utf-8")
+
+
+def page_date_modified(filename: str) -> str:
+    path = ROOT / filename
+    text = path.read_text(encoding="utf-8")
+    match = re.search(r'"dateModified"\s*:\s*"(\d{4}-\d{2}-\d{2})"', text)
+    if not match:
+        raise SystemExit(f"Missing dateModified in {filename}")
+    return match.group(1)
+
+
+def write_sitemap(updated: str) -> None:
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+    ]
+    for loc, changefreq, priority, source in SITEMAP_PAGES:
+        lastmod = updated if source == "data" else page_date_modified(source)
+        lines.extend(
+            [
+                "  <url>",
+                f"    <loc>{loc}</loc>",
+                f"    <lastmod>{lastmod}</lastmod>",
+                f"    <changefreq>{changefreq}</changefreq>",
+                f"    <priority>{priority}</priority>",
+                "  </url>",
+            ]
+        )
+    lines.append("</urlset>")
+    lines.append("")
+    SITEMAP.write_text("\n".join(lines), encoding="utf-8")
 
 
 def write_top50_page(updated: str, rows: list[dict]) -> None:
@@ -243,7 +349,6 @@ __ROWS__
 </body>
 </html>
 """
-    import json
     page = (
         page.replace("__TITLE__", title_attr)
         .replace("__DESC_JSON__", json.dumps(desc))
@@ -257,12 +362,20 @@ __ROWS__
 
 def main() -> None:
     updated, recs = parse_data_js(DATA_JS.read_text(encoding="utf-8"))
+    _kept, excluded = ranking_universe(recs)
     rows = top_n(recs, N)
     if len(rows) < N:
         print(f"Warning: only {len(rows)} rows available")
-    inject_index(tbody_rows(rows))
+    inject_index(tbody_rows(rows), updated)
     write_top50_page(updated, rows)
+    write_sitemap(updated)
     print(f"Top {len(rows)} written to index.html and top-50.html (data as of {updated})")
+    print(f"Homepage dates and sitemap.xml lastmod updated from {updated}")
+    if excluded:
+        labels = ", ".join(
+            f"{e.get('symbol')} 1Y {fmt_pct(e.get('ret1y'))}" for e in excluded
+        )
+        print(f"Excluded {len(excluded)} corrupt non-leveraged return spike(s): {labels}")
     if rows:
         print(f"  #1 {rows[0].get('symbol')}  1Y {fmt_pct(rows[0].get('ret1y'))}")
 

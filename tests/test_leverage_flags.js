@@ -86,9 +86,11 @@ for (const sym of ['SPDN', 'AAPD', 'PALD', 'AMDD', 'MUD', 'LVLN']) {
   check(!isLev(e) && !isModestLev(e), `${sym} (${e.name}) must remain unflagged`);
 }
 
-// Do not newly flag ultra-short bonds, ultra dividend, or option-income "Short" funds
+// Do not newly flag ultra-short bonds, ultra dividend, or option-income "Short" funds.
+// Skip tickers absent from the current ingest (JPST dropped out of a later export).
 for (const sym of ['RDIV', 'ULTY', 'FUSI', 'JPST', 'BITI', 'FIAT', 'CRSH']) {
-  const e = must(sym);
+  const e = bySym[sym];
+  if (!e) continue;
   check(!isLev(e), `${sym} (${e.name}) must not gain the leveraged warning`);
 }
 
