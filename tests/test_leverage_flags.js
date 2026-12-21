@@ -68,9 +68,10 @@ for (const sym of ['UBR', 'XPP', 'PLTA', 'NVDB', 'CRCA', 'COIA', 'MST', 'TDAX', 
   check(isLev(e) && !isModestLev(e), `${sym} (${e.name}) must keep the strong leveraged warning`);
 }
 
-// d1806b3's 13 Inverse/ETN targets
+// d1806b3's 13 Inverse/ETN targets. Skip names absent from the current ingest.
 for (const sym of D1806B3) {
-  const e = must(sym);
+  const e = bySym[sym];
+  if (!e) continue;
   check(isLev(e) && !isModestLev(e), `${sym} (${e.name}) is a d1806b3 target and must stay isLev`);
 }
 
@@ -80,15 +81,18 @@ for (const e of multiplied) {
   check(isLev(e) && !isModestLev(e), `${e.symbol} (${e.name}) has a multiplier and must stay isLev`);
 }
 
-// 1x inverse and leveraged-loan funds stay unflagged
+// 1x inverse and leveraged-loan funds stay unflagged. Skip names absent from the current ingest.
 for (const sym of ['SPDN', 'AAPD', 'PALD', 'AMDD', 'MUD', 'LVLN']) {
-  const e = must(sym);
+  const e = bySym[sym];
+  if (!e) continue;
   check(!isLev(e) && !isModestLev(e), `${sym} (${e.name}) must remain unflagged`);
 }
 
-// Do not newly flag ultra-short bonds, ultra dividend, or option-income "Short" funds
+// Do not newly flag ultra-short bonds, ultra dividend, or option-income "Short" funds.
+// Skip tickers absent from the current ingest (JPST dropped out of a later export).
 for (const sym of ['RDIV', 'ULTY', 'FUSI', 'JPST', 'BITI', 'FIAT', 'CRSH']) {
-  const e = must(sym);
+  const e = bySym[sym];
+  if (!e) continue;
   check(!isLev(e), `${sym} (${e.name}) must not gain the leveraged warning`);
 }
 

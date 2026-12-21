@@ -177,3 +177,47 @@ def test_fmt_matches_historical_style():
     assert enrich.fmt(46.52001770643643) == "46.52"
     assert enrich.fmt(None) == "null"
     assert enrich.fmt(0) == "0"
+
+
+def test_repair_zlc_style_unadjusted_split_jump():
+    """Yahoo recorded R=10 but left pre-split closes ~10x too small."""
+    idx = pd.to_datetime(["2026-08-06", "2026-08-07", "2026-08-10", "2026-08-11"])
+    close = pd.Series([1.45, 1.45, 14.39, 14.37], index=idx)
+    splits = pd.Series([0.0, 0.0, 10.0, 0.0], index=idx)
+    repaired, notes = enrich.repair_split_adjustments(close, splits)
+    assert notes
+    assert repaired.iloc[0] == pytest.approx(14.5)
+    assert repaired.iloc[1] == pytest.approx(14.5)
+    assert repaired.iloc[2] == pytest.approx(14.39)
+    assert enrich.remaining_split_jump(repaired) is None
+    assert close.iloc[-1] / close.iloc[0] > 5
+    assert repaired.iloc[-1] / repaired.iloc[0] < 1.1
+
+
+def test_repair_mud_style_unadjusted_reverse_split_drop():
+    """Yahoo recorded R=0.1 but left pre-split closes ~10x too large."""
+    idx = pd.to_datetime(["2026-03-03", "2026-03-04", "2026-03-05", "2026-03-06"])
+    close = pd.Series([396.0, 375.0, 37.8, 40.3], index=idx)
+    splits = pd.Series([0.0, 0.0, 0.1, 0.0], index=idx)
+    repaired, notes = enrich.repair_split_adjustments(close, splits)
+    assert notes
+    assert repaired.iloc[0] == pytest.approx(39.6)
+    assert repaired.iloc[1] == pytest.approx(37.5)
+    assert repaired.iloc[2] == pytest.approx(37.8)
+    assert enrich.remaining_split_jump(repaired) is None
+
+
+def test_repair_leaves_already_adjusted_series_alone():
+    idx = pd.to_datetime(["2026-08-06", "2026-08-07", "2026-08-10", "2026-08-11"])
+    close = pd.Series([14.50, 14.49, 14.39, 14.37], index=idx)
+    splits = pd.Series([0.0, 0.0, 10.0, 0.0], index=idx)
+    repaired, notes = enrich.repair_split_adjustments(close, splits)
+    assert notes == []
+    pd.testing.assert_series_equal(repaired, close)
+
+
+def test_remaining_split_jump_flags_unrepaired_4x_gap():
+    close = series_from([10.0, 10.1, 40.4, 40.5])
+    hit = enrich.remaining_split_jump(close)
+    assert hit is not None
+    assert hit[1] == pytest.approx(4.0)

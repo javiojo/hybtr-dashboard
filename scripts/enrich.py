@@ -10,6 +10,12 @@ Updated every run (when a value can be computed):
   price, chg, w1, m1, m3, m6, ytd, ret1y,
   high52, low52, sma50, sma100, sma200, vs50, vs200, rsi (Wilder 14)
 
+If Yahoo records a split but auto_adjust leaves a split-sized jump
+(ZLC.TO on 2026-08-10 is the known case), the pre-split closes are
+rescaled before returns are computed. A remaining 4x overnight jump
+is treated as a broken series: history-derived fields are left unchanged
+rather than writing a corrupted spike.
+
 Never overwritten with NaN — the previous value is left in place.
 Seeking Alpha-only fields are left untouched:
   aum, issuer, ac, fund_type, exp, holdings, freq, payout, exdiv, yTTM, yFWD
@@ -81,16 +87,56 @@ def chunked(seq, n):
         yield seq[i : i + n]
 
 
-def fetch_history(tickers: list[str]) -> dict[str, pd.Series]:
-    """Batch download adjusted closes. Returns {ticker: Close series}."""
-    out: dict[str, pd.Series] = {}
+def _series_from_download(df: pd.DataFrame, ticker: str, field: str, single: bool) -> pd.Series | None:
+    """Pull one field (Close or Stock Splits) out of a yfinance download frame."""
+    try:
+        series = None
+        cols = df.columns
+        if isinstance(cols, pd.MultiIndex):
+            if (ticker, field) in cols:
+                series = df[(ticker, field)]
+            elif (field, ticker) in cols:
+                series = df[(field, ticker)]
+            elif ticker in cols.get_level_values(0) and field in df[ticker].columns:
+                series = df[ticker][field]
+            elif field in cols.get_level_values(0):
+                block = df[field]
+                if isinstance(block, pd.DataFrame):
+                    if ticker in block.columns:
+                        series = block[ticker]
+                    elif block.shape[1] == 1:
+                        series = block.iloc[:, 0]
+                else:
+                    series = block
+        elif single and field in cols:
+            series = df[field]
+        elif field in cols:
+            series = df[field]
+        if series is None:
+            return None
+        if isinstance(series, pd.DataFrame):
+            series = series.iloc[:, 0]
+        return series
+    except Exception:
+        return None
+
+
+def fetch_history(tickers: list[str]) -> tuple[dict[str, pd.Series], dict[str, pd.Series]]:
+    """Batch download adjusted closes and split events.
+
+    Returns ({ticker: Close series}, {ticker: Stock Splits series}).
+    """
+    closes: dict[str, pd.Series] = {}
+    splits: dict[str, pd.Series] = {}
     for chunk in chunked(tickers, CHUNK_SIZE):
+        df = None
         for attempt in range(3):
             try:
                 df = yf.download(
                     chunk,
                     period="14mo",
                     auto_adjust=True,
+                    actions=True,
                     progress=False,
                     group_by="ticker",
                     threads=True,
@@ -104,21 +150,20 @@ def fetch_history(tickers: list[str]) -> dict[str, pd.Series]:
                     time.sleep(2 ** attempt)
         if df is None or df.empty:
             continue
-        if len(chunk) == 1:
-            t = chunk[0]
-            if "Close" in df.columns:
-                out[t] = df["Close"].dropna()
-        else:
-            for t in chunk:
-                if t in df.columns.get_level_values(0):
-                    try:
-                        close = df[t]["Close"].dropna()
-                        if not close.empty:
-                            out[t] = close
-                    except Exception:
-                        pass
+        single = len(chunk) == 1
+        for t in chunk:
+            close = _series_from_download(df, t, "Close", single)
+            if close is None:
+                continue
+            close = close.dropna()
+            if close.empty:
+                continue
+            closes[t] = close
+            split_series = _series_from_download(df, t, "Stock Splits", single)
+            if split_series is not None:
+                splits[t] = split_series.fillna(0)
         time.sleep(0.5)
-    return out
+    return closes, splits
 
 
 def _normalize_index(close: pd.Series) -> pd.Series:
@@ -245,6 +290,88 @@ def compute_technicals(close: pd.Series, today: date) -> dict[str, float | None]
     return out
 
 
+# After repair, a remaining 4x overnight gap means the series is still unusable.
+BROKEN_JUMP_UP = 4.0
+BROKEN_JUMP_DOWN = 0.25
+SPLIT_MATCH_TOLERANCE = 0.20  # 20% relative tolerance vs the recorded split factor
+
+
+def _naive_index(series: pd.Series) -> pd.Series:
+    if series is None or series.empty:
+        return series
+    if getattr(series.index, "tz", None) is not None:
+        series = series.copy()
+        series.index = series.index.tz_localize(None)
+    return series
+
+
+def _ratio_close(observed: float, target: float, tol: float = SPLIT_MATCH_TOLERANCE) -> bool:
+    if observed <= 0 or target <= 0:
+        return False
+    return abs(observed / target - 1.0) <= tol
+
+
+def repair_split_adjustments(close: pd.Series, splits: pd.Series | None) -> tuple[pd.Series, list[str]]:
+    """Rescale pre-split closes when Yahoo recorded a split that auto_adjust missed.
+
+    yfinance split ratio R means R new shares per old share. A correctly adjusted
+    series is continuous across the split date. Two failure modes show up:
+      * overnight ratio ≈ R     (ZLC.TO 2026-08-10: 1.45 → 14.39 with R=10)
+      * overnight ratio ≈ 1/R   (classic unadjusted split)
+    In both cases the earlier segment is multiplied so the series joins up.
+    """
+    close = _normalize_index(close.dropna())
+    notes: list[str] = []
+    if close.empty or splits is None or splits.empty:
+        return close, notes
+
+    splits = _naive_index(splits.fillna(0))
+    events = [(idx, float(val)) for idx, val in splits.items() if float(val) not in (0.0, 1.0)]
+    events.sort(key=lambda item: item[0])
+
+    repaired = close.copy()
+    for split_ts, ratio in events:
+        split_day = pd.Timestamp(split_ts).normalize()
+        on_or_after = repaired[repaired.index.normalize() >= split_day]
+        before = repaired[repaired.index.normalize() < split_day]
+        if on_or_after.empty or before.empty:
+            continue
+        prev_close = float(before.iloc[-1])
+        split_close = float(on_or_after.iloc[0])
+        if prev_close <= 0:
+            continue
+        jump = split_close / prev_close
+        # Already continuous: auto_adjust did its job.
+        if _ratio_close(jump, 1.0, tol=0.25):
+            continue
+        scale = None
+        if _ratio_close(jump, ratio):
+            scale = ratio
+        elif _ratio_close(jump, 1.0 / ratio):
+            scale = 1.0 / ratio
+        if scale is None:
+            continue
+        repaired.loc[before.index] = before * scale
+        notes.append(
+            f"repaired split {split_day.date()} ratio={ratio:g} "
+            f"jump={jump:.3f} scale={scale:g}"
+        )
+    return repaired, notes
+
+
+def remaining_split_jump(close: pd.Series) -> tuple[pd.Timestamp, float] | None:
+    """Return the first remaining 4x overnight jump, if any."""
+    close = _normalize_index(close.dropna())
+    if len(close) < 2:
+        return None
+    ratio = close / close.shift(1)
+    bad = ratio[(ratio >= BROKEN_JUMP_UP) | (ratio <= BROKEN_JUMP_DOWN)].dropna()
+    if bad.empty:
+        return None
+    idx = bad.index[0]
+    return idx, float(bad.iloc[0])
+
+
 def compute_all(close: pd.Series, today: date) -> dict[str, float | None]:
     """Returns + technicals for one symbol. Missing keys mean 'leave old value'."""
     out = {}
@@ -310,18 +437,38 @@ def main() -> int:
     unique_tickers = sorted(set(yf_map.values()))
     print(f"Fetching {len(unique_tickers)} unique Yahoo tickers in chunks of {CHUNK_SIZE}")
 
-    ticker_close = fetch_history(unique_tickers)
+    ticker_close, ticker_splits = fetch_history(unique_tickers)
     print(f"Got history for {len(ticker_close)}/{len(unique_tickers)} tickers")
 
     today = date.today()
     results: dict[str, dict] = {}
     failed: list[str] = []
+    repaired_n = 0
+    skipped_broken = 0
     for orig in symbols:
-        close = ticker_close.get(yf_map[orig])
+        ticker = yf_map[orig]
+        close = ticker_close.get(ticker)
         if close is None or close.empty:
             failed.append(orig)
             continue
         try:
+            close, notes = repair_split_adjustments(close, ticker_splits.get(ticker))
+            if notes:
+                repaired_n += 1
+                print(f"  {orig}: {'; '.join(notes)}")
+            broken = remaining_split_jump(close)
+            if broken is not None:
+                skipped_broken += 1
+                print(
+                    f"  {orig}: skip history fields after unrepaired jump "
+                    f"{broken[0].date()} ratio={broken[1]:.3f}",
+                    file=sys.stderr,
+                )
+                # Latest price can still be usable; do not write returns/technicals
+                # computed from a broken series.
+                latest = float(_normalize_index(close).iloc[-1])
+                results[orig] = {"price": latest}
+                continue
             results[orig] = compute_all(close, today)
         except Exception as e:
             print(f"  compute failed for {orig}: {e}", file=sys.stderr)
@@ -329,6 +476,8 @@ def main() -> int:
 
     fail_ratio = len(failed) / len(symbols) if symbols else 0
     print(f"Computed enrichment for {len(results)} symbols. Failed: {len(failed)} ({fail_ratio:.1%})")
+    if repaired_n or skipped_broken:
+        print(f"Split repair: {repaired_n} series rescaled, {skipped_broken} broken series skipped")
     if failed:
         print(f"Failed symbols: {', '.join(failed[:50])}{'...' if len(failed) > 50 else ''}")
 
